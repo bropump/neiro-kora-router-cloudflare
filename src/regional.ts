@@ -292,9 +292,16 @@ export async function refreshRegional(
   const local = await snapshot(env, region),
     byId = new Map(local.map((s) => [s.operator_id, s]));
   const age = (row: Operator) => byId.get(row.id)?.last_probe_at || 0;
+  // Prioritize active operators ahead of offline candidates so failing or
+  // newly discovered offline rows cannot starve active operators' 5m health TTL.
   const selected = [...rows]
     .filter((row) => now - age(row) >= interval)
-    .sort((a, b) => age(a) - age(b) || a.id.localeCompare(b.id))
+    .sort(
+      (a, b) =>
+        (a.status === "active" ? 0 : 1) - (b.status === "active" ? 0 : 1) ||
+        age(a) - age(b) ||
+        a.id.localeCompare(b.id),
+    )
     .slice(0, options.batch);
   async function check(row: Operator) {
     const leaseKey = `config:regional:${region}:${row.id}`;

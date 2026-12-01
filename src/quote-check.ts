@@ -58,19 +58,18 @@ export function checkQuotes(
     if (Object.hasOwn(reply, "error") || !isRecord(reply.result))
       return invalid();
     const quote = reply.result;
+    const isFree = isRecord(row.price) && row.price.type === "free";
+    const lamports = unsignedAmount(quote.fee_in_lamports);
     if (
       quote.signer_pubkey !== row.payer ||
       quote.payment_address !== row.paymentAddress ||
-      unsignedAmount(quote.fee_in_lamports) === null
+      lamports === null
     )
       return invalid();
     const token = isRecord(call.params) ? call.params.fee_token : undefined;
     // Kora may omit token conversion for a genuinely free (zero-lamport) quote.
     const amount =
-      quote.fee_in_token == null &&
-      isRecord(row.price) &&
-      row.price.type === "free" &&
-      unsignedAmount(quote.fee_in_lamports) === 0n
+      quote.fee_in_token == null && isFree && lamports === 0n
         ? 0n
         : unsignedAmount(quote.fee_in_token);
     if (token !== undefined && (typeof token !== "string" || amount === null))

@@ -1,4 +1,6 @@
 import type { Operator, ProbeResult } from "./types.js";
+import { isRecord } from "./types.js";
+import { unsignedAmount } from "./preferences.js";
 import { upstream } from "./upstream.js";
 const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function decodeKey(value: unknown) {
@@ -88,6 +90,7 @@ export async function probeQuote(
   try {
     const hash = await upstream(row.url, "getBlockhash", {}, 3000);
     if (!hash.value.result?.blockhash) return { ok: false, kind: "business" };
+    const isFree = isRecord(row.price) && row.price.type === "free";
     const q = await upstream(
       row.url,
       "estimateTransactionFee",
@@ -100,23 +103,28 @@ export async function probeQuote(
     );
     const v = q.value.result;
     if (q.value.error) return { ok: false, kind: "business" };
+    const lamports = unsignedAmount(v?.fee_in_lamports);
+    const tokenFee =
+      v?.fee_in_token == null && isFree && lamports === 0n
+        ? 0n
+        : unsignedAmount(v?.fee_in_token);
     if (
-      v?.signer_pubkey !== row.payer ||
+      !isRecord(v) ||
+      v.signer_pubkey !== row.payer ||
       v.payment_address !== row.paymentAddress ||
-      typeof v.fee_in_token !== "number" ||
-      !Number.isSafeInteger(v.fee_in_token) ||
-      v.fee_in_token < 0 ||
-      typeof v.fee_in_lamports !== "number" ||
-      !Number.isSafeInteger(v.fee_in_lamports) ||
-      v.fee_in_lamports < 0
+      lamports === null ||
+      tokenFee === null ||
+      lamports > BigInt(Number.MAX_SAFE_INTEGER) ||
+      tokenFee > BigInt(Number.MAX_SAFE_INTEGER) ||
+      (isFree && (lamports !== 0n || tokenFee !== 0n))
     )
       return { ok: false, kind: "protocol" };
     return {
       ok: true,
       ms: q.ms,
       kind: "probe",
-      feeInToken: v.fee_in_token,
-      feeInLamports: v.fee_in_lamports,
+      feeInToken: Number(tokenFee),
+      feeInLamports: Number(lamports),
     };
   } catch {
     return { ok: false, kind: "transport" };

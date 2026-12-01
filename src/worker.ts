@@ -125,7 +125,11 @@ export async function recordConfig(
 const refresh = (rows: Operator[], env: Env, origin: string, region: string) =>
   refreshRegional(
     rows.filter(
-      (row) => listingFresh(row) && ["active", "offline"].includes(row.status),
+      (row) =>
+        listingFresh(row) &&
+        ["active", "offline"].includes(row.status) &&
+        row.funding?.ready === true &&
+        row.funding.lamports >= 5000,
     ),
     env,
     origin,

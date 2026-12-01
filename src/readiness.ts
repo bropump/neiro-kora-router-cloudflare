@@ -275,36 +275,78 @@ export async function checkFunding(
     }));
   }
 }
-export async function refreshFunding(env: Env) {
-  const now = Date.now();
+export const OFFLINE_FUNDING_BACKOFF_MS = 300_000;
+export async function refreshFunding(env: Env, now = Date.now()) {
   const claimed = await env.DB.prepare(
     "INSERT INTO regional_leases(id,n,reset) VALUES ('funding-refresh',1,?) ON CONFLICT(id) DO UPDATE SET reset=excluded.reset WHERE regional_leases.reset<=? RETURNING id",
   )
     .bind(now + 60000, now)
     .first();
   if (!claimed) return;
-  const rows = (
+  // Lane 1: refresh active operators first (up to 50) so dead or unfunded offline
+  // rows can never starve live operators past FUNDING_MAX_AGE_MS.
+  const activeRows = (
     await env.DB.prepare(
-      "SELECT data FROM operators WHERE status IN ('active','offline') AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? AND json_extract(data,'$.listing.expiresAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 50",
+      "SELECT data FROM operators WHERE status='active' AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? AND json_extract(data,'$.listing.expiresAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 50",
     )
       .bind(now - 900000, now)
       .all<{ data: string }>()
   ).results.map((x) => JSON.parse(x.data) as Registration);
+  // Lane 2: always reserve dedicated capacity (up to 25) for offline candidates
+  // so newly discovered funded operators can still join even when >=50 are active.
+  const candidateRows = (
+    await env.DB.prepare(
+      "SELECT data FROM operators WHERE status='offline' AND (COALESCE(json_extract(data,'$.funding.at'),0)=0 OR COALESCE(json_extract(data,'$.funding.at'),0)<=?) AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? AND json_extract(data,'$.listing.expiresAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 25",
+    )
+      .bind(now - OFFLINE_FUNDING_BACKOFF_MS, now - 900000, now)
+      .all<{ data: string }>()
+  ).results.map((x) => JSON.parse(x.data) as Registration);
+  const seen = new Set(activeRows.map((r) => r.id));
+  const rows = [
+    ...activeRows,
+    ...candidateRows.filter((r) => !seen.has(r.id)),
+  ];
   for (let i = 0; i < rows.length; i += 25) {
     const batch = rows.slice(i, i + 25),
-      states = await checkFunding(env, batch);
+      states = await checkFunding(env, batch, now);
+    // Preserve prior valid funding evidence on transient RPC errors rather than
+    // wiping active operators immediately; FUNDING_MAX_AGE_MS still fails closed.
+    const updates = states
+      .map((state, j) => ({ state, row: batch[j] }))
+      .filter(({ state }) => state.reason !== "funding-check-failed");
+    if (!updates.length) continue;
     await env.DB.batch(
-      states.map((state, j) =>
-        env.DB.prepare(
-          "UPDATE operators SET data=json_set(data,'$.funding',json(?)) WHERE id=? AND json_extract(data,'$.payer')=? AND json_extract(data,'$.paymentAddress')=? AND status IN ('active','offline') AND COALESCE(json_extract(data,'$.funding.at'),0)<=?",
-        ).bind(
-          JSON.stringify(state),
-          batch[j].id,
-          state.payer,
-          state.paymentAddress,
-          state.at,
-        ),
-      ),
+      updates.map(({ state, row }) => {
+        const funded = state.ready && state.lamports >= 5000;
+        const failure = !state.ready
+          ? state.reason || "funding-check-failed"
+          : state.lamports < 5000
+            ? "insufficient-sol"
+            : null;
+        // Atomically demote active operators that lose SOL or their NEIRO ATA so
+        // depleted rows cannot linger as zombie status='active' in Lane 1.
+        return funded
+          ? env.DB.prepare(
+              "UPDATE operators SET data=json_set(data,'$.funding',json(?)) WHERE id=? AND json_extract(data,'$.payer')=? AND json_extract(data,'$.paymentAddress')=? AND status IN ('active','offline') AND COALESCE(json_extract(data,'$.funding.at'),0)<=?",
+            ).bind(
+              JSON.stringify(state),
+              row.id,
+              state.payer,
+              state.paymentAddress,
+              state.at,
+            )
+          : env.DB.prepare(
+              "UPDATE operators SET status='offline',data=json_set(data,'$.funding',json(?),'$.status','offline','$.healthy',json('false'),'$.offlineSince',COALESCE(json_extract(data,'$.offlineSince'),?),'$.failureReason',?) WHERE id=? AND json_extract(data,'$.payer')=? AND json_extract(data,'$.paymentAddress')=? AND status IN ('active','offline') AND COALESCE(json_extract(data,'$.funding.at'),0)<=?",
+            ).bind(
+              JSON.stringify(state),
+              state.at,
+              failure,
+              row.id,
+              state.payer,
+              state.paymentAddress,
+              state.at,
+            );
+      }),
     );
   }
 }

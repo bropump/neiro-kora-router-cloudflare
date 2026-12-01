@@ -60,3 +60,49 @@ test('RPC failure cannot replace the directory; complete empty scan removes reti
  DB.sql.exec('DELETE FROM regional_leases');failing=false;
  await syncDirectory(e);assert.equal(DB.sql.prepare('SELECT COUNT(*) AS n FROM operators').get().n,0);
 });
+
+test('skipped slot (-32007) within ledger coverage is rejected per-record without aborting discovery',async()=>{
+ const skipped=listing({anchor_slot:99});
+ const valid=listing({anchor_slot:slot});
+ const clock=Buffer.alloc(40);clock.writeBigUInt64LE(100n);clock.writeBigInt64LE(BigInt(sec),32);
+ let blockCalls=0;
+ const rpc=async(method,params)=>{
+  if(method==='getGenesisHash')return MAINNET_GENESIS;
+  if(method==='getProgramAccounts')return {context:{slot},value:[skipped,skipped,valid]};
+  if(method==='getAccountInfo')return {context:{slot},value:{owner:'Sysvar1111111111111111111111111111111111111',executable:false,data:[clock.toString('base64'),'base64']}};
+  if(method==='minimumLedgerSlot')return 50;
+  if(method==='getBlock'){
+   blockCalls++;
+   if(params[0]===99){const err=Error('directory-rpc-invalid');err.rpcCode=-32007;throw err;}
+   return {blockhash,blockTime:sec-100};
+  }
+  assert.fail(method);
+ };
+ const result=await discover(env,rpc,now);
+ assert.equal(result.rows.length,1);
+ assert.equal(result.rejected,2);
+ assert.equal(blockCalls,2,'skipped slot must be memoized and not re-queried');
+ // If minimumLedgerSlot > skipped anchor_slot and node only has blocks >=100 (pruned, no archival <99), fail closed.
+ await assert.rejects(discover(env,async(m,p)=>{
+  if(m==='minimumLedgerSlot')return 100;
+  if(m==='getBlocks')return [100];
+  if(m==='getBlockTime')return sec-1000;
+  return rpc(m,p);
+ },now));
+ // If local RocksDB retention is already >48h old (expired), <minLedgerSlot is rejected per-record.
+ const expiredRes=await discover(env,async(m,p)=>{
+  if(m==='minimumLedgerSlot')return 100;
+  if(m==='getBlocks')return [100];
+  if(m==='getBlockTime')return sec-173100;
+  return rpc(m,p);
+ },now);
+ assert.equal(expiredRes.rows.length,1);assert.equal(expiredRes.rejected,2);
+ // If BigTable archival coverage returns finalized blocks bracketing slot 99 (98 and 100) without 99, reject per-record.
+ const archivalRes=await discover(env,async(m,p)=>{
+  if(m==='minimumLedgerSlot')return 100;
+  if(m==='getBlocks')return p[0]===100?[100]:[98,100];
+  if(m==='getBlockTime')return sec-1000;
+  return rpc(m,p);
+ },now);
+ assert.equal(archivalRes.rows.length,1);assert.equal(archivalRes.rejected,2);
+});
