@@ -255,7 +255,9 @@ export async function discover(
             if (
               Array.isArray(nearby) &&
               nearby.length > 0 &&
-              nearby.every((s) => Number.isSafeInteger(s) && s >= start && s <= end) &&
+              nearby.every(
+                (s) => Number.isSafeInteger(s) && s >= start && s <= end,
+              ) &&
               !nearby.includes(anchorSlot) &&
               nearby.some((s) => s < anchorSlot) &&
               nearby.some((s) => s > anchorSlot)

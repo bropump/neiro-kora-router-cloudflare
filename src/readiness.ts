@@ -302,10 +302,7 @@ export async function refreshFunding(env: Env, now = Date.now()) {
       .all<{ data: string }>()
   ).results.map((x) => JSON.parse(x.data) as Registration);
   const seen = new Set(activeRows.map((r) => r.id));
-  const rows = [
-    ...activeRows,
-    ...candidateRows.filter((r) => !seen.has(r.id)),
-  ];
+  const rows = [...activeRows, ...candidateRows.filter((r) => !seen.has(r.id))];
   for (let i = 0; i < rows.length; i += 25) {
     const batch = rows.slice(i, i + 25),
       states = await checkFunding(env, batch, now);
