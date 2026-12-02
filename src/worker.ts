@@ -353,7 +353,6 @@ export default {
           latencySource: chosen.latencyBasis || "pinned",
           advertisedPrice: normalizePrice(chosen.price),
           checkedAt: chosen.checkedAt,
-          listingExpiresAt: chosen.listing?.expiresAt,
           sampleQuote: chosen.sampleQuote
             ? {
                 ...chosen.sampleQuote,

@@ -22,8 +22,6 @@ export type OperatorStatus =
 export interface Registration {
   listing?: {
     record: string;
-    anchorSlot: number;
-    expiresAt: number;
     checkedAt: number;
     terms: Record<string, unknown>;
   };

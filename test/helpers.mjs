@@ -77,7 +77,7 @@ export async function fixture(env, now = Date.now()) {
   return {
     id: "fixture-operator",
     url: "https://kora.example.com/",
-    listing: {record: "fixture", anchorSlot: 100, checkedAt: now, expiresAt: now+86400000, terms: { price: {type:"free"}, oracle:"Jupiter" }},
+    listing: {record: "fixture", checkedAt: now, terms: { price: {type:"free"}, oracle:"Jupiter" }},
     enabledMethods: config.enabled_methods,
     payer,
     paymentAddress: payer,

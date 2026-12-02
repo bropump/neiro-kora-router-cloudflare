@@ -287,18 +287,18 @@ export async function refreshFunding(env: Env, now = Date.now()) {
   // rows can never starve live operators past FUNDING_MAX_AGE_MS.
   const activeRows = (
     await env.DB.prepare(
-      "SELECT data FROM operators WHERE status='active' AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? AND json_extract(data,'$.listing.expiresAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 50",
+      "SELECT data FROM operators WHERE status='active' AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 50",
     )
-      .bind(now - 900000, now)
+      .bind(now - 900000)
       .all<{ data: string }>()
   ).results.map((x) => JSON.parse(x.data) as Registration);
   // Lane 2: always reserve dedicated capacity (up to 25) for offline candidates
   // so newly discovered funded operators can still join even when >=50 are active.
   const candidateRows = (
     await env.DB.prepare(
-      "SELECT data FROM operators WHERE status='offline' AND (COALESCE(json_extract(data,'$.funding.at'),0)=0 OR COALESCE(json_extract(data,'$.funding.at'),0)<=?) AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? AND json_extract(data,'$.listing.expiresAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 25",
+      "SELECT data FROM operators WHERE status='offline' AND (COALESCE(json_extract(data,'$.funding.at'),0)=0 OR COALESCE(json_extract(data,'$.funding.at'),0)<=?) AND json_extract(data,'$.payer') IS NOT NULL AND json_extract(data,'$.listing.checkedAt')>? ORDER BY COALESCE(json_extract(data,'$.funding.at'),0),id LIMIT 25",
     )
-      .bind(now - OFFLINE_FUNDING_BACKOFF_MS, now - 900000, now)
+      .bind(now - OFFLINE_FUNDING_BACKOFF_MS, now - 900000)
       .all<{ data: string }>()
   ).results.map((x) => JSON.parse(x.data) as Registration);
   const seen = new Set(activeRows.map((r) => r.id));
