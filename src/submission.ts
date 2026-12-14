@@ -21,7 +21,9 @@ export function submissionRequest(body: unknown): body is RpcRequest {
       (typeof body.id === "number" && Number.isFinite(body.id))) &&
     body.method === "signAndSendTransaction" &&
     isRecord(body.params) &&
-    body.params.respond_after === "sent"
+    (body.params.respond_after === undefined ||
+      body.params.respond_after === "sent" ||
+      body.params.respond_after === "confirmed")
   );
 }
 export function submissionSuccess(body: unknown, response: unknown) {
@@ -110,7 +112,7 @@ export function usableSubmission(
   return (
     stats?.region === region &&
     stats.method === "signAndSendTransaction" &&
-    stats.respondAfter === "sent" &&
+    (stats.respondAfter === "sent" || stats.respondAfter === "confirmed") &&
     current?.windowMs === SUBMISSION_ROUTING_MAX_AGE_MS &&
     Number.isSafeInteger(current.firstAt) &&
     current.firstAt > now - SUBMISSION_ROUTING_MAX_AGE_MS &&

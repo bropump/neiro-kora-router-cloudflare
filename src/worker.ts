@@ -43,6 +43,15 @@ import {
   refreshFunding,
 } from "./readiness.js";
 import { publicOperators } from "./lifecycle.js";
+import { hotDelete, hotGet, hotSet } from "./memcache.js";
+import { handleHeartbeat } from "./heartbeat.js";
+
+const STATIC_CACHE_TTL_MS: Record<string, number> = {
+  getConfig: 60_000,
+  getSupportedTokens: 60_000,
+  getVersion: 60_000,
+  getBlockhash: 2_000,
+};
 
 const ALLOWED_KORA_METHODS = new Set([
   "getConfig",
@@ -138,8 +147,12 @@ export async function recordConfig(
     )
     .run();
   // Successful refreshes do not evict the local routing snapshot.
-  if (!ready)
-    await caches.default.delete(new Request(origin + "/_pool-onchain-v1"));
+  if (!ready) {
+    hotDelete(`pool:${origin}`, env.DB);
+    await (globalThis as { caches?: CacheStorage }).caches?.default?.delete(
+      new Request(origin + "/_pool-onchain-v1"),
+    );
+  }
 }
 const refresh = (rows: Operator[], env: Env, origin: string, region: string) =>
   refreshRegional(
@@ -173,33 +186,41 @@ async function scheduledRefresh(env: Env) {
   );
 }
 async function pool(env: ReadEnv, ctx: ExecutionContext, origin: string) {
-  const key = new Request(origin + "/_pool-onchain-v1"),
-    refreshKey = new Request(origin + "/_pool-onchain-refresh-v1");
-  const fresh = (rows: Operator[]) =>
-    rows.map((row) => ({
+  const memKey = `pool:${origin}`,
+    key = new Request(origin + "/_pool-onchain-v1"),
+    refreshKey = new Request(origin + "/_pool-onchain-refresh-v1"),
+    cacheApi = (globalThis as { caches?: CacheStorage }).caches?.default;
+  const fresh = (rows: Operator[]) => {
+    const now = Date.now();
+    return rows.map((row) => ({
       ...row,
       healthy:
         row.status === "active" &&
         row.healthy === true &&
-        listingFresh(row) &&
-        row.checkedAt <= Date.now() &&
-        row.checkedAt > Date.now() - 300000,
+        listingFresh(row, now) &&
+        row.checkedAt <= now &&
+        row.checkedAt > now - 300000,
     }));
-  const hit = await caches.default.match(key),
-    previous = hit ? await hit.json<CachedRows<Operator>>() : null;
+  };
+  const memHit = hotGet<CachedRows<Operator>>(memKey, env.DB);
+  const previous = memHit
+    ? memHit
+    : await (async () => {
+        const hit = await cacheApi?.match(key);
+        return hit ? await hit.json<CachedRows<Operator>>() : null;
+      })();
   const age = previous ? Date.now() - previous.at : Infinity;
   async function update() {
     const at = Date.now();
     const result = await env.DB.prepare(
       "SELECT data FROM operators WHERE status!='pending' AND json_extract(data,'$.payer') IS NOT NULL",
     ).all<StoredOperator>();
-    const value = {
+    const value: CachedRows<Operator> = {
       at,
-      rows: result.results.map((r) => {
-        return JSON.parse(r.data) as Operator;
-      }),
+      rows: result.results.map((r) => JSON.parse(r.data) as Operator),
     };
-    await caches.default.put(
+    hotSet(memKey, value, 15000, env.DB);
+    await cacheApi?.put(
       key,
       Response.json(value, { headers: { "cache-control": "max-age=120" } }),
     );
@@ -224,12 +245,22 @@ async function pool(env: ReadEnv, ctx: ExecutionContext, origin: string) {
     )
   )
     return fresh(await update());
-  if (age >= 0 && age < 60000) return fresh(previous!.rows);
+  if (age >= 0 && age < 60000) {
+    if (!memHit && previous)
+      hotSet(memKey, previous, Math.min(15000, 60000 - age), env.DB);
+    return fresh(previous!.rows);
+  }
   if (age >= 60000 && age < 120000) {
     ctx.waitUntil(
       (async () => {
-        if (await caches.default.match(refreshKey)) return;
-        await caches.default.put(
+        const memRef = `pool-ref:${origin}`;
+        if (
+          hotGet<boolean>(memRef, env.DB) ||
+          (await cacheApi?.match(refreshKey))
+        )
+          return;
+        hotSet(memRef, true, 5000, env.DB);
+        await cacheApi?.put(
           refreshKey,
           new Response("1", { headers: { "cache-control": "max-age=5" } }),
         );
@@ -282,10 +313,13 @@ async function chooseAvailable(
   options: Parameters<typeof selectOperator>[1],
   origin: string,
   region: string,
+  scope?: object | null,
 ) {
   for (let attempt = 0; attempt <= rows.length; attempt++) {
     const chosen = selectOperator(rows, options);
-    if ((await localFailureUntil(origin, region, chosen.id)) <= Date.now())
+    if (
+      (await localFailureUntil(origin, region, chosen.id, scope)) <= Date.now()
+    )
       return chosen;
     rows.find((row) => row.id === chosen.id)!.healthy = false;
   }
@@ -326,16 +360,30 @@ export default {
       ).success
     )
       return json({ error: "Request limit reached" }, 429);
+    if (url.pathname === "/heartbeat" && request.method === "POST") {
+      try {
+        const raw = await bounded(request, 2048);
+        const hb = await handleHeartbeat(raw, env, url.origin);
+        return json(hb.body, hb.status);
+      } catch (err) {
+        if (err instanceof Error && err.message === "Body limit")
+          return json({ error: "Heartbeat body too large" }, 413);
+        return json({ error: "Invalid heartbeat request" }, 400);
+      }
+    }
     if (url.pathname === "/select" && request.method === "GET") {
       try {
         const prefs = preferences(url.searchParams),
           region = request.cf?.colo || "unknown";
-        const base = await pool(routingEnv(), ctx, url.origin);
+        const [base, scope] = await Promise.all([
+          pool(routingEnv(), ctx, url.origin),
+          fundingScope(env),
+        ]);
         ctx.waitUntil(refresh(base, env, url.origin, region).catch(() => {}));
         const rows = regionalCandidates(
           await loadRegional(base, routingEnv(), url.origin, region, ctx),
           region,
-          await fundingScope(env),
+          scope,
         );
         for (const row of rows)
           if (!matchesPreferences(row, prefs)) row.healthy = false;
@@ -350,6 +398,7 @@ export default {
           },
           url.origin,
           region,
+          routingEnv().DB,
         );
         const pinned = new URL("/rpc", url.origin);
         for (const key of ["selection", "priceGroup", "maxMarkupBps", "method"])
@@ -400,15 +449,18 @@ export default {
     }
     if (url.pathname === "/operators" && request.method === "GET") {
       try {
-        const region = request.cf?.colo || "unknown",
-          baseRows = await pool(routingEnv(), ctx, url.origin);
+        const region = request.cf?.colo || "unknown";
+        const [baseRows, scope] = await Promise.all([
+          pool(routingEnv(), ctx, url.origin),
+          fundingScope(env),
+        ]);
         ctx.waitUntil(
           refresh(baseRows, env, url.origin, region).catch(() => {}),
         );
         const rows = regionalCandidates(
           await loadRegional(baseRows, routingEnv(), url.origin, region, ctx),
           region,
-          await fundingScope(env),
+          scope,
         );
         return json({
           measurementColo: region,
@@ -423,6 +475,7 @@ export default {
             eligible: !!r.healthy,
             status: r.status,
             lastSuccessfulAt: r.lastSuccessfulAt ?? null,
+            lastHeartbeatAt: r.lastHeartbeatAt ?? null,
             offlineSince: r.offlineSince ?? null,
             failureReason: r.healthy
               ? null
@@ -524,12 +577,15 @@ export default {
       const calls = [body];
       const prefs = preferences(url.searchParams);
       checkQuoteRequest(body, prefs.maxFeeNeiroRaw, env.NEIRO_MINT);
-      const baseRows = await pool(routingEnv(), ctx, url.origin);
+      const [baseRows, scope] = await Promise.all([
+        pool(routingEnv(), ctx, url.origin),
+        fundingScope(env),
+      ]);
       ctx.waitUntil(refresh(baseRows, env, url.origin, region).catch(() => {}));
       const rows = regionalCandidates(
         await loadRegional(baseRows, routingEnv(), url.origin, region, ctx),
         region,
-        await fundingScope(env),
+        scope,
       );
       const queryPayer = url.searchParams.get("provider") || undefined,
         operatorId = url.searchParams.get("operator") || undefined;
@@ -600,17 +656,72 @@ export default {
         { mode, payer: specified[0], operatorId, priceGroup, region },
         url.origin,
         region,
+        routingEnv().DB,
       );
       isQuote = body.method === "estimateTransactionFee";
       submissionBody = submissionRequest(body) ? body : undefined;
       forwardStarted = Date.now();
       if (!chosen) throw Error("Selected provider unavailable");
+      const staticTtl =
+        typeof body.method === "string"
+          ? STATIC_CACHE_TTL_MS[body.method]
+          : undefined;
+      const staticKey = staticTtl
+        ? `rpc-static:${chosen.id}:${body.method}`
+        : null;
+      if (staticKey) {
+        const cachedResult = hotGet<unknown>(staticKey, routingEnv().DB);
+        if (cachedResult !== undefined) {
+          const routing = {
+            provider: chosen.payer,
+            providerId: chosen.id,
+            upstreamMs: 0,
+            colo: region,
+            selection: chosen.selectionBasis || "pinned",
+            advertisedPrice: normalizePrice(chosen.price),
+            latencySource: "edge-cache",
+            cache: "HIT",
+          };
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id, result: cachedResult }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "access-control-allow-origin": "*",
+                "access-control-expose-headers":
+                  "x-neiro-routing, x-neiro-cache",
+                "cache-control": "no-store",
+                "x-neiro-cache": "HIT",
+                "x-neiro-routing": JSON.stringify(routing),
+              },
+            },
+          );
+        }
+      }
       const result = await forward(
         chosen.url,
         raw,
         positiveSetting(env, "UPSTREAM_TIMEOUT_MS", 30000),
         positiveSetting(env, "MAX_RPC_RESPONSE_BYTES", 1048576),
       );
+      if (
+        staticKey &&
+        staticTtl &&
+        result.status >= 200 &&
+        result.status < 300 &&
+        result.value &&
+        typeof result.value === "object" &&
+        "result" in result.value &&
+        !("error" in result.value)
+      ) {
+        hotSet(
+          staticKey,
+          (result.value as RpcEnvelope).result,
+          staticTtl,
+          routingEnv().DB,
+        );
+      }
       if (result.status >= 200 && result.status < 300) {
         const failure = checkQuotes(
           body,

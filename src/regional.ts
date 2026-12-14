@@ -18,6 +18,8 @@ import { configCheck } from "./policy.js";
 import { listingConfigMatches } from "./directory.js";
 import { upstream } from "./upstream.js";
 import { boundedSetting } from "./lifecycle.js";
+import { hotDelete, hotGet, hotSet } from "./memcache.js";
+import { probeBackoffMs } from "./heartbeat.js";
 
 // Measurements are scoped to the serving colo. Shared prices provide a cold
 // region fallback; payments never wait for background operator checks.
@@ -36,7 +38,9 @@ async function failureOverlay(
   region: string,
   id: string,
   until: number,
+  scope?: object | null,
 ) {
+  hotSet(`fail:${origin}:${region}:${id}`, until, 30000, scope);
   await cache()?.put(
     cacheKey(origin, region, `failure/${id}`),
     Response.json({ until }, { headers: { "cache-control": "max-age=30" } }),
@@ -46,9 +50,16 @@ export async function localFailureUntil(
   origin: string,
   region: string,
   id: string,
+  scope?: object | null,
 ) {
+  const mem = hotGet<number>(`fail:${origin}:${region}:${id}`, scope);
+  if (mem !== undefined) return mem;
   const hit = await cache()?.match(cacheKey(origin, region, `failure/${id}`));
-  return hit ? (await hit.json<{ until: number }>()).until || 0 : 0;
+  const until = hit ? (await hit.json<{ until: number }>()).until || 0 : 0;
+  if (until > Date.now()) {
+    hotSet(`fail:${origin}:${region}:${id}`, until, until - Date.now(), scope);
+  }
+  return until;
 }
 async function snapshot(env: ReadEnv, region: string) {
   const result = await env.DB.prepare(
@@ -66,22 +77,36 @@ async function cachedRead<T>(
   suffix: string,
   read: () => Promise<T[]>,
   ctx?: ExecutionContext,
+  scope?: object | null,
 ) {
-  const key = cacheKey(origin, region, suffix),
-    hit = await cache()?.match(key);
-  const previous = hit ? await hit.json<CachedRows<T>>() : null,
+  const memKey = `reg:${origin}:${region}:${suffix}`,
+    key = cacheKey(origin, region, suffix),
     now = Date.now();
+  const memHit = hotGet<CachedRows<T>>(memKey, scope);
+  const previous = memHit
+    ? memHit
+    : await (async () => {
+        const hit = await cache()?.match(key);
+        return hit ? await hit.json<CachedRows<T>>() : null;
+      })();
   const freshFor = previous?.rows.length ? 60000 : 5000;
-  if (previous && now >= previous.at && now - previous.at < freshFor)
+  if (previous && now >= previous.at && now - previous.at < freshFor) {
+    if (!memHit)
+      hotSet(
+        memKey,
+        previous,
+        Math.min(15000, freshFor - (now - previous.at)),
+        scope,
+      );
     return previous.rows;
+  }
   async function update() {
     const rows = await read();
+    const record: CachedRows<T> = { at: now, rows };
+    hotSet(memKey, record, rows.length ? 15000 : 5000, scope);
     await cache()?.put(
       key,
-      Response.json(
-        { at: now, rows },
-        { headers: { "cache-control": "max-age=120" } },
-      ),
+      Response.json(record, { headers: { "cache-control": "max-age=120" } }),
     );
     return rows;
   }
@@ -92,8 +117,10 @@ async function cachedRead<T>(
     now - previous.at < 120000 &&
     ctx?.waitUntil
   ) {
+    const markerKey = `reg-ref:${origin}:${region}:${suffix}`;
     const marker = cacheKey(origin, region, `${suffix}-refreshing`);
-    if (!(await cache()?.match(marker))) {
+    if (!hotGet<boolean>(markerKey, scope) && !(await cache()?.match(marker))) {
+      hotSet(markerKey, true, 5000, scope);
       await cache()?.put(
         marker,
         new Response("1", { headers: { "cache-control": "max-age=5" } }),
@@ -118,7 +145,14 @@ export async function loadRegional(
   ctx?: ExecutionContext,
 ) {
   const [stats, shared] = await Promise.all([
-    cachedRead(origin, region, "stats", () => snapshot(env, region), ctx),
+    cachedRead(
+      origin,
+      region,
+      "stats",
+      () => snapshot(env, region),
+      ctx,
+      env.DB,
+    ),
     cachedRead(
       origin,
       "SHARED",
@@ -130,6 +164,7 @@ export async function loadRegional(
         return value.results || [];
       },
       ctx,
+      env.DB,
     ),
   ]);
   const byId = new Map(stats.map((s) => [s.operator_id, s])),
@@ -206,7 +241,7 @@ export async function noteQuote(
     source = kind === "probe" ? "probe" : "traffic";
   // Immediately suppress local failures, even if the persistence write fails.
   if (!ok && ["transport", "protocol"].includes(kind))
-    await failureOverlay(origin, region, row.id, now + 30000);
+    await failureOverlay(origin, region, row.id, now + 30000, env.DB);
   if (ok && typeof ms === "number" && Number.isFinite(ms) && ms >= 0) {
     // Customer timings are diagnostic, not the sample ranking signal. Avoid a
     // persistence write per payment; this best-effort local throttle needs no D1.
@@ -279,7 +314,10 @@ export async function refreshRegional(
     180000,
     240000,
   );
-  if (await cache()?.match(key)) return;
+  const memRefreshKey = `refresh:${origin}:${region}`;
+  if (hotGet<boolean>(memRefreshKey, env.DB) || (await cache()?.match(key)))
+    return;
+  hotSet(memRefreshKey, true, wakeMs, env.DB);
   await cache()?.put(
     key,
     new Response("1", {
@@ -292,13 +330,14 @@ export async function refreshRegional(
   const local = await snapshot(env, region),
     byId = new Map(local.map((s) => [s.operator_id, s]));
   const age = (row: Operator) => byId.get(row.id)?.last_probe_at || 0;
-  // Prioritize active operators ahead of offline candidates so failing or
-  // newly discovered offline rows cannot starve active operators' 5m health TTL.
+  // Prioritize active and freshly heartbeating operators ahead of dormant
+  // offline listings; dead listings without heartbeats back off up to 6 hours.
   const selected = [...rows]
-    .filter((row) => now - age(row) >= interval)
+    .filter((row) => now - age(row) >= probeBackoffMs(row, interval, now))
     .sort(
       (a, b) =>
         (a.status === "active" ? 0 : 1) - (b.status === "active" ? 0 : 1) ||
+        (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0) ||
         age(a) - age(b) ||
         a.id.localeCompare(b.id),
     )
@@ -364,7 +403,7 @@ export async function refreshRegional(
         config_json: JSON.stringify(value),
       });
     } catch {
-      await failureOverlay(origin, region, row.id, Date.now() + 30000);
+      await failureOverlay(origin, region, row.id, Date.now() + 30000, env.DB);
       await env.DB.prepare(
         "UPDATE regional_leases SET reset=MAX(reset,?) WHERE id=?",
       )
@@ -476,5 +515,9 @@ export async function refreshRegional(
       }),
     );
   // Publish newly measured latency locally without waiting for the snapshot TTL.
-  if (selected.length) await cache()?.delete(cacheKey(origin, region, "stats"));
+  if (selected.length) {
+    hotDelete(`reg:${origin}:${region}:stats`, env.DB);
+    hotDelete(`reg:${origin}:SHARED:observations`, env.DB);
+    await cache()?.delete(cacheKey(origin, region, "stats"));
+  }
 }

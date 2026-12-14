@@ -34,6 +34,7 @@ export interface Registration {
   checkedAt: number;
   verifiedAt?: number;
   lastSuccessfulAt?: number;
+  lastHeartbeatAt?: number;
   offlineSince?: number;
   failureReason?: string | null;
   failures?: number;
@@ -107,7 +108,7 @@ export interface SubmissionSummary {
 export interface SubmissionStats extends SubmissionSummary {
   region: string;
   method: "signAndSendTransaction";
-  respondAfter: "sent";
+  respondAfter: "sent" | "confirmed";
   retentionMs: number;
   stale: boolean;
   routing: (SubmissionSummary & { windowMs: number }) | null;

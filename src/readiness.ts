@@ -25,16 +25,20 @@ export interface Funding {
 }
 const endpoint = (env: Settings) =>
   env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
+const FUNDING_SCOPE_CACHE = new Map<string, string>();
 export async function fundingScope(env: Settings) {
+  const raw = JSON.stringify([endpoint(env), env.NEIRO_MINT, MAINNET_GENESIS]);
+  const cached = FUNDING_SCOPE_CACHE.get(raw);
+  if (cached) return cached;
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(
-      JSON.stringify([endpoint(env), env.NEIRO_MINT, MAINNET_GENESIS]),
-    ),
+    new TextEncoder().encode(raw),
   );
-  return Array.from(new Uint8Array(digest), (b) =>
+  const hex = Array.from(new Uint8Array(digest), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
+  if (FUNDING_SCOPE_CACHE.size < 32) FUNDING_SCOPE_CACHE.set(raw, hex);
+  return hex;
 }
 export async function associatedAddress(owner: string, mint: string) {
   const encode = getAddressEncoder();

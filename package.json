@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "start": "node --experimental-strip-types src/server.ts",
     "deploy": "npm run typecheck && wrangler deploy",
     "db:apply": "wrangler d1 execute neiro-kora-router --remote --file=schema.sql",
     "typecheck": "tsc --noEmit",
