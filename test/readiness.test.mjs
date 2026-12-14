@@ -57,18 +57,41 @@ test("funded plain SOL payer and an initialized zero-token ATA qualify", async (
       false,
     );
   }
+  // Malformed SPL Token Account layout (invalid COption or native flag) is rejected
+  for (const mutate of [
+    (b) => b.writeUInt32LE(2, 72), // invalid delegate COption tag
+    (b) => b.writeUInt32LE(1, 109), // is_native set on NEIRO ATA
+    (b) => b.writeUInt32LE(2, 129), // invalid close_authority COption tag
+    (b) => { b[76] = 1; }, // non-zero delegate pubkey when delegate COption=0
+  ]) {
+    const bytes = Buffer.from(ata.data[0], "base64");
+    mutate(bytes);
+    assert.equal(
+      decodeFunding(
+        sol,
+        { ...ata, data: [bytes.toString("base64"), "base64"] },
+        row,
+        mint,
+        f.ata,
+        1488440,
+        100,
+        f.scope,
+      ).reason,
+      "neiro-ata-invalid-layout",
+    );
+  }
 });
 test("funding evidence expires, binds RPC scope and respects sampled SOL fee", async () => {
   const env = { NEIRO_MINT: mint },
     row = await fixture(env),
     f = row.funding;
   assert.equal(
-    fundingExclusion({ ...row, funding: { ...f, lamports: 4999 } }, f.scope),
+    fundingExclusion({ ...row, funding: { ...f, lamports: 9_999_999 } }, f.scope),
     "insufficient-sol",
   );
   assert.equal(
     fundingExclusion(
-      { ...row, sampleQuote: { ok: true, at: f.at, feeInLamports: 200000 } },
+      { ...row, sampleQuote: { ok: true, at: f.at, feeInLamports: 60_000_000 } },
       f.scope,
     ),
     "insufficient-sol",
@@ -180,7 +203,7 @@ test("unfunded offline Sybil spam cannot starve active operators during funding 
   assert.equal(checkedPayers.length, 26);
 });
 
-test("active operator depleted below 5000 lamports is atomically demoted to offline", async (t) => {
+test("active operator depleted below 0.01 SOL (10_000_000 lamports) is atomically demoted to offline", async (t) => {
   const DB = database(),
     now = Date.now(),
     env = { DB, NEIRO_MINT: mint };
@@ -193,7 +216,7 @@ test("active operator depleted below 5000 lamports is atomically demoted to offl
     if (q.method === "getGenesisHash") result = MAINNET_GENESIS;
     else if (q.method === "getMinimumBalanceForRentExemption") result = 1488440;
     else if (q.method === "getMultipleAccounts") {
-      result = { context: { slot: 105 }, value: accounts(0) };
+      result = { context: { slot: 105 }, value: accounts(5_000_000) };
     } else assert.fail(q.method);
     return Response.json({ jsonrpc: "2.0", id: 1, result });
   });
@@ -243,7 +266,7 @@ test("dedicated Lane 2 allows newly discovered candidates even when 50 operators
     DB.sql.prepare("SELECT data FROM operators WHERE id=?").get(newcomer.id).data,
   );
   assert.equal(updated.funding.ready, true);
-  assert.equal(updated.funding.lamports, 100000);
+  assert.equal(updated.funding.lamports, 50_000_000);
 });
 
 test("probeQuote accepts omitted fee_in_token for verified zero-cost free operators while sending fee_token", async (t) => {

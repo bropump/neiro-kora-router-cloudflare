@@ -1,20 +1,5 @@
-import type { KoraConfig, KoraIdentity, RpcEnvelope } from "./types.js";
-import { bounded, configCheck } from "./policy.js";
-// Optional owner-reported display metadata. Never used for routing or eligibility.
-export function hostingRegions(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 16) return [];
-  if (
-    !value.every(
-      (v) =>
-        typeof v === "string" &&
-        v.trim().length > 0 &&
-        v.length <= 80 &&
-        !/[\u0000-\u001f\u007f]/.test(v),
-    )
-  )
-    return [];
-  return [...new Set(value.map((v: string) => v.trim()))];
-}
+import type { RpcEnvelope } from "./types.js";
+import { bounded } from "./policy.js";
 // Cloudflare global fetch only: no VPC bindings, credentials, cookies or caller headers.
 // Private networking must never be bound to this deployment. Redirects are forbidden.
 export async function upstream<T = Record<string, unknown>>(
@@ -40,17 +25,6 @@ export async function upstream<T = Record<string, unknown>>(
   )
     throw Error("Invalid Kora response");
   return { value, ms: Date.now() - start };
-}
-export async function inspect(url: string, mint: string) {
-  const identity = await upstream<KoraIdentity>(url, "getPayerSigner");
-  const config = await upstream<KoraConfig>(url, "getConfig");
-  return {
-    ...configCheck(config.value.result, identity.value.result, mint),
-    latencyMs: config.ms,
-    price: config.value.result!.validation_config!.price,
-    checkedAt: Date.now(),
-    healthy: true,
-  };
 }
 // Customer JSON is forwarded exactly as received, including transaction strings,
 // IDs and parameters. The router does not add signer_key or rewrite transactions.

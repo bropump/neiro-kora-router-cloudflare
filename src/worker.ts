@@ -36,8 +36,27 @@ import {
   localFailureUntil,
 } from "./regional.js";
 import { probeQuote, transactionPayer } from "./probe.js";
-import { fundingExclusion, fundingScope, refreshFunding } from "./readiness.js";
+import {
+  fundingExclusion,
+  fundingScope,
+  MIN_SOL_LAMPORTS,
+  refreshFunding,
+} from "./readiness.js";
 import { publicOperators } from "./lifecycle.js";
+
+const ALLOWED_KORA_METHODS = new Set([
+  "getConfig",
+  "getPayerSigner",
+  "getSupportedTokens",
+  "getBlockhash",
+  "estimateTransactionFee",
+  "signTransaction",
+  "signAndSendTransaction",
+  "signTransactionIfPaid",
+  "getVersion",
+  "liveness",
+]);
+const DEFAULT_MAX_RPC_BODY_BYTES = 65536;
 function positiveSetting(env: Settings, key: keyof Settings, fallback: number) {
   const n = Number(env[key] ?? fallback);
   if (!Number.isSafeInteger(n) || n < 1) throw Error("Invalid " + key);
@@ -129,7 +148,7 @@ const refresh = (rows: Operator[], env: Env, origin: string, region: string) =>
         listingFresh(row) &&
         ["active", "offline"].includes(row.status) &&
         row.funding?.ready === true &&
-        row.funding.lamports >= 5000,
+        row.funding.lamports >= MIN_SOL_LAMPORTS,
     ),
     env,
     origin,
@@ -448,22 +467,61 @@ export default {
     try {
       if (request.headers.has("x-neiro-router-hop"))
         return json({ error: "Routing loop" }, 400);
-      const raw = await bounded(
-        request,
-        positiveSetting(env, "MAX_RPC_BODY_BYTES", 1048576),
-      );
-      const body = JSON.parse(raw) as RpcRequest | RpcRequest[],
-        batch = Array.isArray(body),
-        calls = batch ? body : [body];
+      let raw: string;
+      try {
+        raw = await bounded(
+          request,
+          positiveSetting(
+            env,
+            "MAX_RPC_BODY_BYTES",
+            DEFAULT_MAX_RPC_BODY_BYTES,
+          ),
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message === "Body limit")
+          return json({ error: "Request body too large" }, 413);
+        return json({ error: "Invalid request body" }, 400);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return json({ error: "Invalid JSON-RPC request" }, 400);
+      }
+      if (Array.isArray(parsed))
+        return json(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: "JSON-RPC batches are not supported",
+            },
+          },
+          400,
+        );
+      const body = parsed as RpcRequest;
       if (
-        !calls.length ||
-        calls.some(
-          (call) =>
-            !call || call.jsonrpc !== "2.0" || typeof call.method !== "string",
-        )
+        !body ||
+        typeof body !== "object" ||
+        body.jsonrpc !== "2.0" ||
+        typeof body.method !== "string"
       )
         return json({ error: "Invalid JSON-RPC request" }, 400);
-      id = batch ? null : ((body as RpcRequest).id ?? null);
+      id = body.id ?? null;
+      if (!ALLOWED_KORA_METHODS.has(body.method))
+        return json(
+          {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32601,
+              message: "Unsupported Kora method",
+            },
+          },
+          400,
+        );
+      const calls = [body];
       const prefs = preferences(url.searchParams);
       checkQuoteRequest(body, prefs.maxFeeNeiroRaw, env.NEIRO_MINT);
       const baseRows = await pool(routingEnv(), ctx, url.origin);
@@ -518,11 +576,13 @@ export default {
           },
           400,
         );
-      // Match only known signing capabilities; all other JSON-RPC methods pass through.
+      // Enforce signing capability requirements for signing methods.
       const required = calls.flatMap((call) => {
         if (call.method === "signTransaction") return ["sign_transaction"];
         if (call.method === "signAndSendTransaction")
           return ["sign_and_send_transaction"];
+        if (call.method === "signTransactionIfPaid")
+          return ["sign_transaction_if_paid"];
         return [];
       });
       for (const row of rows)
@@ -541,8 +601,7 @@ export default {
         url.origin,
         region,
       );
-      isQuote =
-        !batch && (body as RpcRequest).method === "estimateTransactionFee";
+      isQuote = body.method === "estimateTransactionFee";
       submissionBody = submissionRequest(body) ? body : undefined;
       forwardStarted = Date.now();
       if (!chosen) throw Error("Selected provider unavailable");

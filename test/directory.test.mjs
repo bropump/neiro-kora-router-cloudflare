@@ -36,7 +36,7 @@ test('same P2P verifier accepts signed v6 and v5 terms offline without getBlock 
  assert.equal(v5Result.rows[0].payer,operator);
 });
 test('legacy, wrong-network and private endpoints cannot enter routing',async()=>{
- for(const patch of [{v:4},{genesis:blockhash},{url:'https://localhost/'},{url:'https://127.0.0.1/'},{url:'https://router.example.com/'}]){
+ for(const patch of [{v:4},{genesis:blockhash},{url:'https://localhost/'},{url:'https://127.0.0.1/'},{url:'http://127.0.0.1:18080/'},{url:'https://router.example.com/'}]){
   const result=await discover({...env,ROUTER_HOSTS:'router.example.com'},chain([listing(patch)]),now);assert.equal(result.rows.length,0);
  }
 });

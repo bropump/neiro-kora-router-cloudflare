@@ -53,9 +53,6 @@ export async function bounded(response: Request | Response, max = 65536) {
   }
   return new TextDecoder().decode(out);
 }
-export async function bodyJSON(req: Request, max = 2048): Promise<unknown> {
-  return JSON.parse(await bounded(req, max));
-}
 export function configCheck(
   config: KoraConfig | undefined,
   identity: KoraIdentity | undefined,

@@ -7,9 +7,12 @@ export function checkQuoteRequest(
   cap: string | undefined,
   mint: string,
 ) {
+  if (Array.isArray(body))
+    throw new PreferenceError("JSON-RPC batches are not supported");
   if (cap === undefined) return;
+  if (unsignedAmount(cap) === null)
+    throw new PreferenceError("Invalid maxFeeNeiroRaw");
   if (
-    Array.isArray(body) ||
     body.method !== "estimateTransactionFee" ||
     !isRecord(body.params) ||
     body.params.fee_token !== mint ||
@@ -33,56 +36,61 @@ export function checkQuotes(
   row: Operator,
   cap?: string,
 ): QuoteFailure | null {
-  // Preserve arbitrary batches unchanged. A batch may already have submitted a
-  // payment before a quote is returned; do not hide its responses behind a new error.
-  // Explicit caps reject batches before forwarding (checkQuoteRequest).
-  if (Array.isArray(body) || body.method !== "estimateTransactionFee")
-    return null;
-  const calls = [body];
-  const quotes = calls;
+  if (Array.isArray(body))
+    return {
+      status: 400,
+      code: -32600,
+      message: "JSON-RPC batches are not supported",
+    };
+  if (body.method !== "estimateTransactionFee") return null;
+  const parsedCap = cap === undefined ? null : unsignedAmount(cap);
+  if (cap !== undefined && parsedCap === null)
+    return {
+      status: 400,
+      code: -32602,
+      message: "Invalid maxFeeNeiroRaw",
+    };
   const invalid = (): QuoteFailure => ({
     status: 502,
     code: -32002,
     message: "Operator quote failed identity or response checks",
   });
-  const replies = [response];
-  for (const call of quotes) {
-    if (call.id === undefined) continue; // Notifications have no quote response to validate.
-    if (calls.filter((c) => c.id === call.id).length !== 1) return invalid();
-    const matches = replies.filter((r) => isRecord(r) && r.id === call.id);
-    if (matches.length !== 1 || !isRecord(matches[0])) return invalid();
-    const reply = matches[0];
-    if (reply.jsonrpc !== "2.0") return invalid();
-    if (Object.hasOwn(reply, "error") && !Object.hasOwn(reply, "result"))
-      continue; // Preserve Kora's own error unchanged.
-    if (Object.hasOwn(reply, "error") || !isRecord(reply.result))
-      return invalid();
-    const quote = reply.result;
-    const isFree = isRecord(row.price) && row.price.type === "free";
-    const lamports = unsignedAmount(quote.fee_in_lamports);
-    if (
-      quote.signer_pubkey !== row.payer ||
-      quote.payment_address !== row.paymentAddress ||
-      lamports === null
-    )
-      return invalid();
-    const token = isRecord(call.params) ? call.params.fee_token : undefined;
-    // Kora may omit token conversion for a genuinely free (zero-lamport) quote.
-    const amount =
-      quote.fee_in_token == null && isFree && lamports === 0n
-        ? 0n
-        : unsignedAmount(quote.fee_in_token);
-    if (token !== undefined && (typeof token !== "string" || amount === null))
-      return invalid();
-    if (quote.fee_in_token != null && amount === null) return invalid();
-    if (Object.hasOwn(quote, "fee_token") && quote.fee_token !== token)
-      return invalid();
-    if (cap !== undefined && (amount === null || amount > BigInt(cap)))
-      return {
-        status: 422,
-        code: -32003,
-        message: "Operator quote exceeds maxFeeNeiroRaw",
-      };
+  if (body.id === undefined) {
+    if (parsedCap !== null) return invalid();
+    return null;
   }
+  if (!isRecord(response) || response.id !== body.id) return invalid();
+  const reply = response;
+  if (reply.jsonrpc !== "2.0") return invalid();
+  if (Object.hasOwn(reply, "error") && !Object.hasOwn(reply, "result"))
+    return null; // Preserve Kora's own error unchanged.
+  if (Object.hasOwn(reply, "error") || !isRecord(reply.result))
+    return invalid();
+  const quote = reply.result;
+  const isFree = isRecord(row.price) && row.price.type === "free";
+  const lamports = unsignedAmount(quote.fee_in_lamports);
+  if (
+    quote.signer_pubkey !== row.payer ||
+    quote.payment_address !== row.paymentAddress ||
+    lamports === null
+  )
+    return invalid();
+  const token = isRecord(body.params) ? body.params.fee_token : undefined;
+  // Kora may omit token conversion for a genuinely free (zero-lamport) quote.
+  const amount =
+    quote.fee_in_token == null && isFree && lamports === 0n
+      ? 0n
+      : unsignedAmount(quote.fee_in_token);
+  if (token !== undefined && (typeof token !== "string" || amount === null))
+    return invalid();
+  if (quote.fee_in_token != null && amount === null) return invalid();
+  if (Object.hasOwn(quote, "fee_token") && quote.fee_token !== token)
+    return invalid();
+  if (parsedCap !== null && (amount === null || amount > parsedCap))
+    return {
+      status: 422,
+      code: -32003,
+      message: "Operator quote exceeds maxFeeNeiroRaw",
+    };
   return null;
 }

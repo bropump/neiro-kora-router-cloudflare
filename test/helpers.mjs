@@ -96,7 +96,7 @@ export async function fixture(env, now = Date.now()) {
       payer,
       paymentAddress: payer,
       ata: await associatedAddress(payer, mint),
-      lamports: 100000,
+      lamports: 50_000_000,
       ready: true,
       reason: null,
     },
@@ -117,7 +117,7 @@ export function insert(db, row) {
       JSON.stringify(row),
     );
 }
-export function accounts(balance = 100000) {
+export function accounts(balance = 50_000_000) {
   const token = new Uint8Array(165),
     enc = getAddressEncoder();
   token.set(enc.encode(address(mint)));

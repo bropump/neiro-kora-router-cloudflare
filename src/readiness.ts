@@ -11,6 +11,7 @@ import type { Env, Operator, Registration, Settings } from "./types.js";
 export const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 export const FUNDING_MAX_AGE_MS = 180_000;
+export const MIN_SOL_LAMPORTS = 10_000_000;
 export interface Funding {
   at: number;
   slot: number;
@@ -137,6 +138,25 @@ export function decodeFunding(
     )
       throw Error("neiro-ata-identity");
     if (data[108] !== 1) throw Error("neiro-ata-not-initialized-or-frozen");
+    // Validate full SPL Token Account layout (COption tags and non-native invariant).
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const delegateOption = view.getUint32(72, true);
+    const isNativeOption = view.getUint32(109, true);
+    const closeAuthorityOption = view.getUint32(129, true);
+    const isZeroRange = (start: number, end: number) => {
+      for (let i = start; i < end; i++) if (data[i] !== 0) return false;
+      return true;
+    };
+    if (
+      (delegateOption !== 0 && delegateOption !== 1) ||
+      (delegateOption === 0 &&
+        (!isZeroRange(76, 108) || !isZeroRange(121, 129))) ||
+      isNativeOption !== 0 ||
+      !isZeroRange(113, 121) ||
+      (closeAuthorityOption !== 0 && closeAuthorityOption !== 1) ||
+      (closeAuthorityOption === 0 && !isZeroRange(133, 165))
+    )
+      throw Error("neiro-ata-invalid-layout");
     if (lamports(ataAccount) < rent) throw Error("neiro-ata-not-rent-exempt");
     state.ready = true;
   } catch (error) {
@@ -166,8 +186,8 @@ export function fundingExclusion(
     fresh(sample.at, now, 660000) &&
     Number.isSafeInteger(sample.feeInLamports) &&
     sample.feeInLamports! >= 0
-      ? Math.max(5000, sample.feeInLamports!)
-      : 5000;
+      ? Math.max(MIN_SOL_LAMPORTS, sample.feeInLamports!)
+      : MIN_SOL_LAMPORTS;
   return f.lamports < floor ? "insufficient-sol" : null;
 }
 // One prelude and one account RPC per <=25 operators. Never signs or creates accounts.
@@ -314,10 +334,10 @@ export async function refreshFunding(env: Env, now = Date.now()) {
     if (!updates.length) continue;
     await env.DB.batch(
       updates.map(({ state, row }) => {
-        const funded = state.ready && state.lamports >= 5000;
+        const funded = state.ready && state.lamports >= MIN_SOL_LAMPORTS;
         const failure = !state.ready
           ? state.reason || "funding-check-failed"
-          : state.lamports < 5000
+          : state.lamports < MIN_SOL_LAMPORTS
             ? "insufficient-sol"
             : null;
         // Atomically demote active operators that lose SOL or their NEIRO ATA so

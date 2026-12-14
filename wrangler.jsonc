@@ -2,7 +2,7 @@
   "name": "neiro-kora-router",
   "main": "src/worker.ts",
   "compatibility_date": "2026-10-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "workers_dev": true,
   "ratelimits": [
     {
@@ -20,7 +20,7 @@
     "CONFIG_CHECK_CONCURRENCY": "2",
     "REGIONAL_CONFIG_BATCH_SIZE": "12",
     "REGIONAL_PROBE_INTERVAL_MS": "180000",
-    "MAX_RPC_BODY_BYTES": "1048576",
+    "MAX_RPC_BODY_BYTES": "65536",
     "MAX_RPC_RESPONSE_BYTES": "1048576",
     "UPSTREAM_TIMEOUT_MS": "30000",
   },

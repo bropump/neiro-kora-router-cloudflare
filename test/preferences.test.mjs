@@ -50,10 +50,20 @@ test('cap on submission is rejected before any upstream call',async(t)=>{
  const {env}=await setup(t);t.mock.method(globalThis,'fetch',()=>assert.fail('must not submit'));const ctx=context();
  const r=await worker.fetch(req('/rpc?maxFeeNeiroRaw=100',JSON.stringify({...quoteCall,method:'signAndSendTransaction'})),env,ctx);assert.equal(r.status,400);await ctx.finish();
 });
-test('mixed batches remain passthrough without a cap; cap rejects them before forwarding',async()=>{
- const row=await fixture({NEIRO_MINT:mint});const batch=[quoteCall,{jsonrpc:'2.0',id:2,method:'signTransaction'}];
- assert.equal(checkQuotes(batch,[reply({signer_pubkey:'wrong'}),{jsonrpc:'2.0',id:2,result:{}}],row),null);
- assert.throws(()=>checkQuoteRequest(batch,'100',mint));
+test("batches are rejected both with and without a fee cap", async () => {
+  const row = await fixture({ NEIRO_MINT: mint });
+  const batch = [quoteCall, { jsonrpc: "2.0", id: 2, method: "signTransaction" }];
+  assert.equal(
+    checkQuotes(
+      batch,
+      [reply({ signer_pubkey: "wrong" }), { jsonrpc: "2.0", id: 2, result: {} }],
+      row,
+    ).status,
+    400,
+  );
+  assert.throws(() => checkQuoteRequest(batch, undefined, mint));
+  assert.throws(() => checkQuoteRequest(batch, "100", mint));
+  assert.throws(() => checkQuoteRequest(quoteCall, "-1", mint));
 });
 test('free zero-cost quote may omit token amount; a paid quote may not',async()=>{
  const row=await fixture({NEIRO_MINT:mint});assert.equal(checkQuotes(quoteCall,reply({fee_in_lamports:0,fee_in_token:null}),row,'0'),null);

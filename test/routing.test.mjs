@@ -157,12 +157,59 @@ test("sign-only operators route signTransaction; signAndSend requires capability
  assert.equal((await worker.fetch(request('/rpc',unsupported),env,ctx)).status,503);
  assert.deepEqual(calls,[raw]);await ctx.finish();
 });
-test("unknown JSON-RPC methods pass through and old enrollment is gone",async(t)=>{
- const {env}=await setup(t);let n=0;
- t.mock.method(globalThis,'fetch',async()=>{n++;return Response.json({jsonrpc:'2.0',id:1,error:{code:-32601,message:'upstream method error'}})});
- const ctx=context();const raw=JSON.stringify({jsonrpc:'2.0',id:1,method:'futureKoraMethod',params:{hello:'world'}});
- const res=await worker.fetch(request('/rpc',raw),env,ctx);assert.equal(res.status,200);assert.equal((await res.json()).error.code,-32601);assert.equal(n,1);
- const removed=await worker.fetch(request('/operators/register',JSON.stringify({url:'https://arbitrary.example.com'})),env,context());assert.equal(removed.status,404);assert.equal(n,1);await ctx.finish();
+test("disallowed JSON-RPC methods, batches, and oversized bodies are rejected before any upstream call", async (t) => {
+  const { env } = await setup(t);
+  let n = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    n++;
+    return Response.json({ jsonrpc: "2.0", id: 1, result: {} });
+  });
+  const ctx = context();
+  const badMethod = await worker.fetch(
+    request(
+      "/rpc",
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "futureKoraMethod", params: {} }),
+    ),
+    env,
+    ctx,
+  );
+  assert.equal(badMethod.status, 400);
+  assert.equal((await badMethod.json()).error.code, -32601);
+
+  const batchRes = await worker.fetch(
+    request(
+      "/rpc",
+      JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "getVersion" }]),
+    ),
+    env,
+    ctx,
+  );
+  assert.equal(batchRes.status, 400);
+  assert.equal((await batchRes.json()).error.code, -32600);
+
+  const hugeRes = await worker.fetch(
+    request(
+      "/rpc",
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getVersion",
+        params: { pad: "x".repeat(70_000) },
+      }),
+    ),
+    env,
+    ctx,
+  );
+  assert.equal(hugeRes.status, 413);
+
+  const removed = await worker.fetch(
+    request("/operators/register", JSON.stringify({ url: "https://arbitrary.example.com" })),
+    env,
+    context(),
+  );
+  assert.equal(removed.status, 404);
+  assert.equal(n, 0);
+  await ctx.finish();
 });
 
 test('expired cached funding re-reads D1 before routing, without probing operators',async(t)=>{
