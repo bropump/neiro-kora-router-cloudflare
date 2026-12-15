@@ -662,8 +662,15 @@ export default {
       submissionBody = submissionRequest(body) ? body : undefined;
       forwardStarted = Date.now();
       if (!chosen) throw Error("Selected provider unavailable");
+      const emptyParams =
+        body.params === undefined ||
+        body.params === null ||
+        (Array.isArray(body.params) && body.params.length === 0) ||
+        (typeof body.params === "object" &&
+          !Array.isArray(body.params) &&
+          Object.keys(body.params).length === 0);
       const staticTtl =
-        typeof body.method === "string"
+        emptyParams && typeof body.method === "string"
           ? STATIC_CACHE_TTL_MS[body.method]
           : undefined;
       const staticKey = staticTtl
@@ -715,12 +722,15 @@ export default {
         "result" in result.value &&
         !("error" in result.value)
       ) {
-        hotSet(
-          staticKey,
-          (result.value as RpcEnvelope).result,
-          staticTtl,
-          routingEnv().DB,
-        );
+        const resVal = (result.value as RpcEnvelope).result;
+        const cacheable =
+          body.method !== "getBlockhash" ||
+          (!!resVal &&
+            typeof resVal === "object" &&
+            typeof (resVal as Record<string, unknown>).blockhash === "string");
+        if (cacheable) {
+          hotSet(staticKey, resVal, staticTtl, routingEnv().DB);
+        }
       }
       if (result.status >= 200 && result.status < 300) {
         const failure = checkQuotes(

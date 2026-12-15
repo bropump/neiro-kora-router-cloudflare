@@ -5,6 +5,7 @@ import worker from "../src/worker.ts";
 import { heartbeatMessage, probeBackoffMs } from "../src/heartbeat.ts";
 import { keystring } from "../src/listing/read-record.mjs";
 import { startStandaloneServer } from "../src/server.ts";
+import { isPrivateIp } from "../src/upstream.ts";
 import {
   database,
   fixture,
@@ -205,4 +206,30 @@ test("portable standalone VPS/Bunny server runs over HTTP with built-in SQLite",
   assert.equal(ojson.measurementColo, "LOCAL-VPS");
   assert.ok(Array.isArray(ojson.operators));
   assert.ok(env.DB);
+});
+
+test("SSRF guard rejects loopback, RFC1918, metadata, CGNAT, and IPv6 private addresses", () => {
+  for (const bad of [
+    "127.0.0.1",
+    "169.254.169.254",
+    "10.0.0.1",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.55",
+    "100.64.0.1",
+    "0.0.0.0",
+    "::1",
+    "::",
+    "::ffff:127.0.0.1",
+    "::ffff:169.254.169.254",
+    "fe80::1",
+    "fc00::1",
+    "fd12::1",
+    "224.0.0.1",
+  ]) {
+    assert.equal(isPrivateIp(bad), true, `expected ${bad} to be rejected`);
+  }
+  for (const good of ["1.1.1.1", "8.8.8.8", "185.199.108.153", "2606:4700:4700::1111"]) {
+    assert.equal(isPrivateIp(good), false, `expected ${good} to be allowed`);
+  }
 });

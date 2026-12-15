@@ -187,7 +187,10 @@ export function startStandaloneServer(opts: StandaloneOptions = {}) {
         if (Array.isArray(v)) headers.set(k, v.join(", "));
         else if (v !== undefined) headers.set(k, v);
       }
-      if (!headers.has("cf-connecting-ip")) {
+      // Prevent client header spoofing from bypassing the rate limiter on direct VPS deployments.
+      // Only trust `cf-connecting-ip` when explicitly deployed behind a trusted proxy (`TRUST_PROXY=true`).
+      const trustProxy = process.env.TRUST_PROXY === "true";
+      if (!trustProxy || !headers.get("cf-connecting-ip")?.trim()) {
         headers.set(
           "cf-connecting-ip",
           req.socket.remoteAddress || "127.0.0.1",
